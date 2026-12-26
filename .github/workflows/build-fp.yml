@@ -1,0 +1,62 @@
+name: Build FP test module (degas)
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get source (hoshikv, MIT)
+        run: |
+          git clone https://github.com/hoshikv/MiOplusFingerprint-rs src
+          git -C src checkout 515a619
+      - name: Build
+        working-directory: src
+        run: |
+          rustup target add aarch64-linux-android
+          NDK="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android34-clang"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android34 --sysroot=$NDK/sysroot -isystem $NDK/sysroot/usr/include/c++/v1"
+          cargo build --release --target aarch64-linux-android --bin mfp-daemon
+      - name: Pack module
+        run: |
+          mkdir module
+          cp src/target/aarch64-linux-android/release/mfp-daemon src/LICENSE module/
+          cat > module/module.prop <<'P'
+          id=mfp_rs_test
+          name=MiOplusFingerprint-rs test (degas)
+          version=0.1
+          versionCode=1
+          author=hoshikv, KacperPorts
+          description=Action = przelacz rust/stock. Restart zawsze przywraca stock.
+          P
+          cat > module/action.sh <<'A'
+          MODDIR=${0%/*}
+          LOG=/sdcard/mfp-test.log
+          init() { nsenter -t 1 -m -- "$@"; }
+          SVC=$(cat /vendor/etc/init/*.rc /odm/etc/init/*.rc 2>/dev/null | awk '$1=="service" && $3 ~ /mfp-daemon$/ {print $2; exit}')
+          BIN=$(cat /vendor/etc/init/*.rc /odm/etc/init/*.rc 2>/dev/null | awk '$1=="service" && $3 ~ /mfp-daemon$/ {print $3; exit}')
+          [ -n "$SVC" ] && [ -f "$BIN" ] || { echo "Nie znalazlem uslugi mfp-daemon"; exit 1; }
+          restore() { stop "$SVC"; init umount "$BIN"; start "$SVC"; }
+          if init grep -q " $BIN " /proc/self/mountinfo; then
+            restore; echo "Przywrocony stock"; exit 0
+          fi
+          cp "$MODDIR/mfp-daemon" /data/local/tmp/mfp-daemon-rs
+          chmod 755 /data/local/tmp/mfp-daemon-rs
+          chown root:shell /data/local/tmp/mfp-daemon-rs
+          chcon "$(ls -Z "$BIN" | awk '{print $1}')" /data/local/tmp/mfp-daemon-rs || exit 1
+          logcat -c
+          stop "$SVC"
+          init mount --bind /data/local/tmp/mfp-daemon-rs "$BIN" || { start "$SVC"; echo "Mount nieudany"; exit 1; }
+          start "$SVC"
+          sleep 8
+          P1=$(pidof mfp-daemon); sleep 4; P2=$(pidof mfp-daemon)
+          { echo "svc=$SVC bin=$BIN pid=$P1/$P2"; logcat -d | grep -iE 'mfp|fingerprint|avc.*mfp|linker'; } > $LOG
+          if [ -z "$P1" ] || [ "$P1" != "$P2" ]; then
+            restore; echo "Rust sie wywalil, przywrocony stock. Log: $LOG"; exit 1
+          fi
+          echo "Dziala wersja Rust. Log: $LOG"
+          A
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mfp-rs-degas-test
+          path: module/
+          
